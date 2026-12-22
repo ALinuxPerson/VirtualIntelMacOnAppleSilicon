@@ -227,6 +227,7 @@ enum {
     SVC_XRSTOR = 73,
     SVC_RDRAND = 74, // returns 64-bit random in x16
     SVC_XSETBV = 75, // ecx=x1, edx:eax=x2:x0 -> sets XCR0
+    SVC_VERW = 76, // x16 selector -> sets SPSR.Z (ZF) if writable data segment accessible at CPL/RPL
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and

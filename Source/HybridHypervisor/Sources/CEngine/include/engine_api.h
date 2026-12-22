@@ -52,6 +52,8 @@ typedef struct {
     // Another CPU emulator owns the machine, and takes single instructions back on ENGINE_RUN_FALLBACK: hlt, rare x87, unknown opcodes, far control
     // flow, any MSR outside the syscall family, the APIC. In-VM APIC is off, interrupts come through has_interrupt_waiting and acknowledge_interrupt.
     bool hybrid;
+    // Nonzero: extend direct-map GPA ceiling (pageInfo/ramTop) to at least this address for 64-bit PCI BARs (e.g. virtio-gpu hostmem).
+    uint64_t direct_gpa_top;
 } EngineConfig;
 
 typedef enum {

@@ -1262,6 +1262,18 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             case OP_XRSTOR:
                 emit_monitor_op(in);
                 break;
+            case OP_VERW:
+                if (in->rm_reg) {
+                    if (live_after[i] & F_Z) {
+                        mov_reg(1, S0, in->rm);
+                        svc(SVC_VERW);
+                    }
+                } else {
+                    ldst(1, 2, S0, addr_prepare(in, 2));
+                    if (live_after[i] & F_Z)
+                        svc(SVC_VERW);
+                }
+                break;
             case OP_RDRAND: {
                 // Fast EL0 pop from c->rdrand_buf[--c->rdrand_left]; only trap to SVC_RDRAND on empty buffer (1 in 64).
                 movimm(S2, __builtin_offsetof(EngineCtx, rdrand_buf));

@@ -6273,6 +6273,23 @@ void mon_sync(void) {
                 c->xcr0 = val;
                 break;
             }
+            case SVC_VERW: {
+                u32 sel = (u32)c->x[R_S0] & 0xffffu;
+                u64 d = 0;
+                bool ok = (sel & ~3u) != 0 &&
+                          (!(sel & 4u) || (c->ldtr & ~3u)) &&
+                          desc_read(sel, &d) &&
+                          (d & DESC_S) &&
+                          !(d & DESC_CODE) &&
+                          (d & DESC_RW) &&
+                          desc_dpl(d) >= c->cpl &&
+                          desc_dpl(d) >= (sel & 3u);
+                if (ok)
+                    c->spsr |= (1ULL << 30);
+                else
+                    c->spsr &= ~(1ULL << 30);
+                break;
+            }
             case SVC_X87:
                 x87_op();
                 break;

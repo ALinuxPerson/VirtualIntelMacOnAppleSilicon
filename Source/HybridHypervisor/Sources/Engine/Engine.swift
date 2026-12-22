@@ -64,6 +64,8 @@ public struct EngineOptions {
     public var ramBelow4G: UInt64 = 0
     /// Another CPU emulator owns the machine and takes single instructions back: see `ENGINE_RUN_FALLBACK`.
     public var hybrid = false
+    /// Nonzero: extend `ramTop` / `pageInfo` to cover 64-bit PCI BAR direct mappings (e.g. virtio-gpu hostmem).
+    public var directGPATop: UInt64 = 0
     public init() {}
 }
 
@@ -126,6 +128,7 @@ public final class Engine {
     private var vtimerOffset: UInt64 = 0
     /// One past the highest RAM/direct-mapped GPA. Below it there can be holes, which `PI_RAM` and `PI_DIRECT` tell apart.
     public let ramTop: UInt64
+    private let ramEnd: UInt64
     private let splitAbove4G: Bool
     private let privIPA: UInt64
     private let useLargeIPA: Bool
@@ -168,11 +171,12 @@ public final class Engine {
         gate = CodeCacheGate()
         let below = options.ramBelow4G
         splitAbove4G = below != 0 && options.ramBytes > below
-        let ramEnd = splitAbove4G ? (1 << 32) + options.ramBytes - below : options.ramBytes
-        // Hybrid guests with <= 3 GB RAM place PCI BARs (vga.vram, vmsvga.fifo, headless mailbox) in the 32-bit MMIO hole
-        // above RAM and below 4 GB. Keep pageInfo/ramTop covering at least 4 GB so mapDirect accepts those regions instead
-        // of forcing every framebuffer write through MMIO/TCG fallback.
-        ramTop = options.hybrid ? max(ramEnd, 1 << 32) : ramEnd
+        let computedRamEnd = splitAbove4G ? (1 << 32) + options.ramBytes - below : options.ramBytes
+        ramEnd = computedRamEnd
+        // Hybrid guests with <= 3 GB RAM place PCI BARs in the 32-bit MMIO hole below 4 GB, and guests with 64-bit
+        // direct-mapped PCI BARs (e.g. virtio-gpu hostmem) place them above RAM. Keep ramTop covering those GPAs
+        // while marking only [0, below) and [4 GB, ramEnd) as PI_RAM so mapDirect() accepts them.
+        ramTop = options.hybrid ? max(max(computedRamEnd, 1 << 32), options.directGPATop) : computedRamEnd
         // The monitor's per-frame tables hold 512 GB of frames (lazily paged); see OFF_MIRROR_HEAD, OFF_RMAP_HEAD, OFF_PAGEINFO.
         if ramTop > kMaxRamBytes { throw EngineError.stop("RAM reaches past GPA \(kMaxRamBytes >> 30) GB") }
         let needLargeIPA = ramTop > (56 << 30)
@@ -284,6 +288,7 @@ public final class Engine {
         ram = first.ram
         priv = first.priv
         ramTop = first.ramTop
+        ramEnd = first.ramEnd
         splitAbove4G = first.splitAbove4G
         privIPA = first.privIPA
         useLargeIPA = first.useLargeIPA
@@ -489,7 +494,7 @@ public final class Engine {
             let pageInfo = priv + Int(kOffPageInfo)
             let lowFrames = Int(min(options.ramBelow4G != 0 ? options.ramBelow4G : options.ramBytes, options.ramBytes) >> 12)
             memset(pageInfo, Int32(PI_RAM), lowFrames)
-            if splitAbove4G { memset(pageInfo + (1 << 20), Int32(PI_RAM), Int((ramTop - (1 << 32)) >> 12)) }
+            if splitAbove4G { memset(pageInfo + (1 << 20), Int32(PI_RAM), Int((ramEnd - (1 << 32)) >> 12)) }
         }
         ctx.pointee.df = 1
         ctx.pointee.rflags_sys = 0x202

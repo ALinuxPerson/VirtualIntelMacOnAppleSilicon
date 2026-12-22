@@ -901,8 +901,19 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 in->op = OP_LTR;
                 in->sub = s == 0 ? 3 : s == 1 ? 1 : s == 2 ? 2 : 0;
                 w = in->rm_reg && (s < 2) ? sz : 2;
-            } else
-                set_bad(in, "verr, verw");
+            } else if (s == 5) {
+                if (in->lock) {
+                    BADUD("lock on verw");
+                } else {
+                    in->op = OP_VERW;
+                    in->writes = F_Z;
+                    w = 2;
+                }
+            } else if (s == 4) {
+                set_bad(in, "verr");
+            } else {
+                BADUD("0F 00 /6 or /7");
+            }
         } else if (opc == 0x01) {
             u8 m = *p;
             if (m == 0xF8) {

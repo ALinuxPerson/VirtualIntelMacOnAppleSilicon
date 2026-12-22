@@ -139,6 +139,7 @@ enum {
     OP_RDRAND,
     OP_XGETBV,
     OP_XSETBV,
+    OP_VERW,
 };
 
 typedef struct {
