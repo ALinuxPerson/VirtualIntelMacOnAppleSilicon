@@ -1,0 +1,18 @@
+--- a/server/render_worker.c
++++ b/server/render_worker.c
+@@ -199,13 +199,8 @@
+       return -1;
+    }
+ 
+-   /* Set kqueue to non-blocking mode */
+-   int flags = fcntl(kq, F_GETFL);
+-   if (flags == -1 || fcntl(kq, F_SETFL, flags | O_NONBLOCK) == -1) {
+-      render_log("failed to set kqueue non-blocking");
+-      close(kq);
+-      return -1;
+-   }
++   /* kqueue fds reject O_NONBLOCK via fcntl on macOS; not needed since
++    * render_worker_jail_drain_sigchld_fd polls kevent with a zero timeout. */
+ 
+    return kq;
+ }

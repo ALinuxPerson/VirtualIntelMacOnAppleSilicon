@@ -7,9 +7,14 @@ deps=${PVG_QEMU_DEPS:-${repo:h:h:h}/pvg-qemu-deps}
 [[ $(uname -s) == Darwin ]] || exit 65
 if [[ $(uname -m) == arm64 ]]; then
     build=${PVG_QEMU_BUILD:-$repo/Build/qemu/build-arm64-pvg}
-    export PATH="/opt/homebrew/bin:$PATH"
-    export PKG_CONFIG=/opt/homebrew/bin/pkgconf
-    export PKG_CONFIG_PATH=/opt/homebrew/lib/pkgconfig
+    if [[ -n ${IN_NIX_SHELL:-} && -n ${PKG_CONFIG:-} ]]; then
+        # Dependencies come from the flake dev shell (nix develop).
+        :
+    else
+        export PATH="/opt/homebrew/bin:$PATH"
+        export PKG_CONFIG=/opt/homebrew/bin/pkgconf
+        export PKG_CONFIG_PATH=/opt/homebrew/lib/pkgconfig
+    fi
     host_args=(--enable-tcg --disable-hvf)
 else
     build=${PVG_QEMU_BUILD:-$repo/Build/qemu/build-pvg}
