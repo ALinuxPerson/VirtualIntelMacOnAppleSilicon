@@ -48,16 +48,31 @@ static void sdl2_set_scanout_mode(struct sdl2_console *scon, bool scanout)
     }
 }
 
+/*
+ * Guest scanouts are usually XRGB/XBGR whose "X" byte is undefined (often 0).
+ * On macOS the window surface (ANGLE/CAMetalLayer) is composited with its
+ * alpha channel, so stray alpha makes the window see-through: backgrounds turn
+ * black and text looks outlined. Force the presented alpha to opaque.
+ */
+static void sdl2_gl_force_opaque(void)
+{
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+}
+
 static void sdl2_gl_render_surface(struct sdl2_console *scon)
 {
     int ww, wh;
 
     SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
 
-    SDL_GetWindowSize(scon->real_window, &ww, &wh);
+    SDL_GL_GetDrawableSize(scon->real_window, &ww, &wh);
     surface_gl_setup_viewport(scon->gls, scon->surface, ww, wh);
 
     surface_gl_render_texture(scon->gls, scon->surface);
+    sdl2_gl_force_opaque();
     SDL_GL_SwapWindow(scon->real_window);
 }
 
@@ -149,6 +164,9 @@ QEMUGLContext sdl2_gl_create_context(DisplayGLCtx *dgc,
 
     SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
 
+    int major = params->major_ver;
+    int minor = params->minor_ver;
+
     SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
     if (scon->opts->gl == DISPLAY_GL_MODE_ON ||
         scon->opts->gl == DISPLAY_GL_MODE_CORE) {
@@ -157,9 +175,13 @@ QEMUGLContext sdl2_gl_create_context(DisplayGLCtx *dgc,
     } else if (scon->opts->gl == DISPLAY_GL_MODE_ES) {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
                             SDL_GL_CONTEXT_PROFILE_ES);
+        if (major > 3 || (major == 3 && minor > 0)) {
+            major = 3;
+            minor = 0;
+        }
     }
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, params->major_ver);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, params->minor_ver);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, major);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, minor);
 
     ctx = SDL_GL_CreateContext(scon->real_window);
 
@@ -170,6 +192,17 @@ QEMUGLContext sdl2_gl_create_context(DisplayGLCtx *dgc,
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
                             SDL_GL_CONTEXT_PROFILE_ES);
         ctx = SDL_GL_CreateContext(scon->real_window);
+    }
+    if (!ctx && scon->opts->gl == DISPLAY_GL_MODE_ES) {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
+                            SDL_GL_CONTEXT_PROFILE_ES);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        ctx = SDL_GL_CreateContext(scon->real_window);
+    }
+    if (!ctx) {
+        fprintf(stderr, "sdl2_gl_create_context(%d.%d) failed: %s\n",
+                params->major_ver, params->minor_ver, SDL_GetError());
     }
 
     SDL_GL_MakeCurrent(scon->real_window, current_ctx);
@@ -191,6 +224,10 @@ int sdl2_gl_make_context_current(DisplayGLCtx *dgc,
     SDL_GLContext sdlctx = (SDL_GLContext)ctx;
 
     assert(scon->opengl);
+
+    if (SDL_GL_GetCurrentContext() == sdlctx) {
+        return 0;
+    }
 
     return SDL_GL_MakeCurrent(scon->real_window, sdlctx);
 }
@@ -224,6 +261,14 @@ void sdl2_gl_scanout_texture(DisplayChangeListener *dcl,
     scon->h = h;
     scon->y0_top = backing_y_0_top;
 
+    if (scon->opts->gl == DISPLAY_GL_MODE_ES) {
+        scon->scanout_mode = true;
+        scon->guest_fb.width = backing_width;
+        scon->guest_fb.height = backing_height;
+        scon->guest_fb.texture = backing_id;
+        return;
+    }
+
     SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
 
     sdl2_set_scanout_mode(scon, true);
@@ -241,16 +286,48 @@ void sdl2_gl_scanout_flush(DisplayChangeListener *dcl,
     if (!scon->scanout_mode) {
         return;
     }
-    if (!scon->guest_fb.framebuffer) {
-        return;
+
+    if (SDL_GL_GetCurrentContext() != scon->winctx) {
+        SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+    }
+    SDL_GL_GetDrawableSize(scon->real_window, &ww, &wh);
+
+    if (scon->opts->gl == DISPLAY_GL_MODE_ES) {
+        static GLuint blit_sampler;
+        static SDL_GLContext blit_sampler_ctx;
+
+        if (!scon->guest_fb.texture) {
+            return;
+        }
+        if (!scon->gls) {
+            scon->gls = qemu_gl_init_shader();
+        }
+        if (!blit_sampler || blit_sampler_ctx != scon->winctx) {
+            glGenSamplers(1, &blit_sampler);
+            glSamplerParameteri(blit_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glSamplerParameteri(blit_sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glSamplerParameteri(blit_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glSamplerParameteri(blit_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            blit_sampler_ctx = scon->winctx;
+        }
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, ww, wh);
+        glActiveTexture(GL_TEXTURE0);
+        glBindSampler(0, blit_sampler);
+        glBindTexture(GL_TEXTURE_2D, scon->guest_fb.texture);
+        qemu_gl_run_texture_blit(scon->gls, scon->y0_top);
+        glBindSampler(0, 0);
+    } else {
+        if (!scon->guest_fb.framebuffer) {
+            return;
+        }
+        egl_fb_setup_default(&scon->win_fb, ww, wh, 0, 0);
+        egl_fb_blit(&scon->win_fb, &scon->guest_fb, !scon->y0_top);
     }
 
-    SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
-
-    SDL_GetWindowSize(scon->real_window, &ww, &wh);
-    egl_fb_setup_default(&scon->win_fb, ww, wh, 0, 0);
-    egl_fb_blit(&scon->win_fb, &scon->guest_fb, !scon->y0_top);
-
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    sdl2_gl_force_opaque();
     SDL_GL_SwapWindow(scon->real_window);
 }
 

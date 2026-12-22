@@ -58,8 +58,9 @@ static int guest_x, guest_y;
 static SDL_Cursor *guest_sprite;
 static Notifier mouse_mode_notifier;
 
-#define SDL2_REFRESH_INTERVAL_BUSY 10
-#define SDL2_MAX_IDLE_COUNT (2 * GUI_REFRESH_INTERVAL_DEFAULT \
+#define SDL2_REFRESH_INTERVAL_BUSY 4
+#define SDL2_REFRESH_INTERVAL_IDLE 16
+#define SDL2_MAX_IDLE_COUNT (2 * SDL2_REFRESH_INTERVAL_IDLE \
                              / SDL2_REFRESH_INTERVAL_BUSY + 1)
 
 /* introduced in SDL 2.0.10 */
@@ -80,9 +81,50 @@ static struct sdl2_console *get_scon_from_window(uint32_t window_id)
     return NULL;
 }
 
+static void sdl2_get_drawable_size(struct sdl2_console *scon, int *dw, int *dh)
+{
+    if (scon->opengl) {
+        SDL_GL_GetDrawableSize(scon->real_window, dw, dh);
+    } else if (scon->real_renderer) {
+        SDL_GetRendererOutputSize(scon->real_renderer, dw, dh);
+    } else {
+        SDL_GetWindowSize(scon->real_window, dw, dh);
+    }
+}
+
+static void sdl2_update_ui_info(struct sdl2_console *scon, bool delay)
+{
+    int ww = 0, wh = 0, dw = 0, dh = 0;
+    QemuUIInfo info = { 0 };
+
+    if (!scon->real_window || scon->hidden || !scon->dcl.con ||
+        !qemu_console_is_graphic(scon->dcl.con)) {
+        return;
+    }
+
+    SDL_GetWindowSize(scon->real_window, &ww, &wh);
+    sdl2_get_drawable_size(scon, &dw, &dh);
+    if (dw <= 0 || dh <= 0) {
+        return;
+    }
+
+    info.width = dw;
+    info.height = dh;
+#ifdef __APPLE__
+    if (ww > 0 && wh > 0 && dw > ww) {
+        /* Report physical size matching ~96 logical pt/in so Linux/KDE
+         * detects ~192 DPI (2x Retina scaling) automatically. */
+        info.width_mm = (uint32_t)(ww * 25.4 / 96.0);
+        info.height_mm = (uint32_t)(wh * 25.4 / 96.0);
+    }
+#endif
+    qemu_console_set_ui_info(scon->dcl.con, &info, delay);
+}
+
 void sdl2_window_create(struct sdl2_console *scon)
 {
     int flags = 0;
+    int win_w, win_h;
 
     if (!scon->surface) {
         return;
@@ -97,16 +139,38 @@ void sdl2_window_create(struct sdl2_console *scon)
     if (scon->hidden) {
         flags |= SDL_WINDOW_HIDDEN;
     }
+#ifdef __APPLE__
+    flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+#endif
 #ifdef CONFIG_OPENGL
     if (scon->opengl) {
         flags |= SDL_WINDOW_OPENGL;
+        if (scon->opts->gl == DISPLAY_GL_MODE_ES) {
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
+                                SDL_GL_CONTEXT_PROFILE_ES);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        }
+    }
+#endif
+
+    win_w = surface_width(scon->surface);
+    win_h = surface_height(scon->surface);
+#ifdef __APPLE__
+    if (!scon->hidden) {
+        SDL_Rect usable;
+        if (SDL_GetDisplayUsableBounds(0, &usable) == 0 &&
+            (win_w > usable.w || win_h > usable.h)) {
+            win_w = MAX(win_w / 2, 320);
+            win_h = MAX(win_h / 2, 200);
+        }
     }
 #endif
 
     scon->real_window = SDL_CreateWindow("", SDL_WINDOWPOS_UNDEFINED,
                                          SDL_WINDOWPOS_UNDEFINED,
-                                         surface_width(scon->surface),
-                                         surface_height(scon->surface),
+                                         win_w,
+                                         win_h,
                                          flags);
     if (scon->opengl) {
         const char *driver = "opengl";
@@ -121,6 +185,9 @@ void sdl2_window_create(struct sdl2_console *scon)
         SDL_SetHint(SDL_HINT_RENDER_BATCHING, "1");
 
         scon->winctx = SDL_GL_CreateContext(scon->real_window);
+        if (!scon->winctx) {
+            fprintf(stderr, "SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+        }
         SDL_GL_SetSwapInterval(0);
 
 #ifdef CONFIG_OPENGL
@@ -154,13 +221,49 @@ void sdl2_window_destroy(struct sdl2_console *scon)
 
 void sdl2_window_resize(struct sdl2_console *scon)
 {
+    int ww = 0, wh = 0, dw = 0, dh = 0;
+    int surf_w, surf_h, target_w, target_h;
+
     if (!scon->real_window) {
         return;
     }
 
-    SDL_SetWindowSize(scon->real_window,
-                      surface_width(scon->surface),
-                      surface_height(scon->surface));
+    if (SDL_GetWindowFlags(scon->real_window) &
+        (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) {
+        return;
+    }
+
+    surf_w = surface_width(scon->surface);
+    surf_h = surface_height(scon->surface);
+    SDL_GetWindowSize(scon->real_window, &ww, &wh);
+    sdl2_get_drawable_size(scon, &dw, &dh);
+
+    /* Guest already matches the current backing drawable. */
+    if (surf_w == dw && surf_h == dh) {
+        return;
+    }
+
+    target_w = surf_w;
+    target_h = surf_h;
+#ifdef __APPLE__
+    if (ww > 0 && wh > 0 && dw > ww) {
+        SDL_Rect usable;
+        int disp = SDL_GetWindowDisplayIndex(scon->real_window);
+        int scaled_w = (int)((int64_t)surf_w * ww / dw);
+        int scaled_h = (int)((int64_t)surf_h * wh / dh);
+        if (scon->scanout_mode ||
+            surf_w >= 1600 ||
+            (disp >= 0 && SDL_GetDisplayUsableBounds(disp, &usable) == 0 &&
+             (surf_w > usable.w || surf_h > usable.h))) {
+            target_w = scaled_w;
+            target_h = scaled_h;
+        }
+    }
+#endif
+    if (target_w == ww && target_h == wh) {
+        return;
+    }
+    SDL_SetWindowSize(scon->real_window, target_w, target_h);
 }
 
 static void sdl2_redraw(struct sdl2_console *scon)
@@ -363,6 +466,7 @@ static void toggle_full_screen(struct sdl2_console *scon)
         }
         SDL_SetWindowFullscreen(scon->real_window, 0);
     }
+    sdl2_update_ui_info(scon, true);
     sdl2_redraw(scon);
 }
 
@@ -601,15 +705,15 @@ static void handle_windowevent(SDL_Event *ev)
 
     switch (ev->window.event) {
     case SDL_WINDOWEVENT_RESIZED:
-        {
-            QemuUIInfo info = {
-                .width = ev->window.data1,
-                .height = ev->window.data2,
-            };
-            qemu_console_set_ui_info(scon->dcl.con, &info, true);
-        }
+        sdl2_update_ui_info(scon, true);
         sdl2_redraw(scon);
         break;
+#ifdef SDL_WINDOWEVENT_DISPLAY_CHANGED
+    case SDL_WINDOWEVENT_DISPLAY_CHANGED:
+        sdl2_update_ui_info(scon, true);
+        sdl2_redraw(scon);
+        break;
+#endif
     case SDL_WINDOWEVENT_EXPOSED:
         sdl2_redraw(scon);
         break;
@@ -634,7 +738,7 @@ static void handle_windowevent(SDL_Event *ev)
         }
         break;
     case SDL_WINDOWEVENT_RESTORED:
-        qemu_console_listener_set_refresh(&scon->dcl, GUI_REFRESH_INTERVAL_DEFAULT);
+        qemu_console_listener_set_refresh(&scon->dcl, SDL2_REFRESH_INTERVAL_IDLE);
         break;
     case SDL_WINDOWEVENT_MINIMIZED:
         qemu_console_listener_set_refresh(&scon->dcl, 500);
@@ -721,7 +825,7 @@ void sdl2_poll_events(struct sdl2_console *scon)
         if (scon->idle_counter < SDL2_MAX_IDLE_COUNT) {
             scon->idle_counter++;
             if (scon->idle_counter >= SDL2_MAX_IDLE_COUNT) {
-                scon->dcl.update_interval = GUI_REFRESH_INTERVAL_DEFAULT;
+                scon->dcl.update_interval = SDL2_REFRESH_INTERVAL_IDLE;
             }
         }
     } else {
@@ -746,7 +850,17 @@ static void sdl_mouse_warp(DisplayChangeListener *dcl,
         if (gui_grab || qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
             SDL_SetCursor(guest_sprite);
             if (!qemu_input_is_absolute(scon->dcl.con) && !absolute_enabled) {
-                SDL_WarpMouseInWindow(scon->real_window, x, y);
+                int scr_w = 0, scr_h = 0;
+                int surf_w = surface_width(scon->surface);
+                int surf_h = surface_height(scon->surface);
+                SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
+                if (scr_w > 0 && scr_h > 0 && surf_w > 0 && surf_h > 0) {
+                    SDL_WarpMouseInWindow(scon->real_window,
+                                          (int)((int64_t)x * scr_w / surf_w),
+                                          (int)((int64_t)y * scr_h / surf_h));
+                } else {
+                    SDL_WarpMouseInWindow(scon->real_window, x, y);
+                }
             }
         }
     } else if (gui_grab) {
@@ -871,7 +985,7 @@ static void sdl2_display_early_init(DisplayOptions *o)
 static void sdl2_set_hint_x11_force_egl(void)
 {
 #if defined(SDL_HINT_VIDEO_X11_FORCE_EGL) && defined(CONFIG_OPENGL) && \
-    defined(CONFIG_X11)
+    defined(CONFIG_X11) && !defined(__APPLE__)
     Display *x_disp = XOpenDisplay(NULL);
     EGLDisplay egl_display;
 

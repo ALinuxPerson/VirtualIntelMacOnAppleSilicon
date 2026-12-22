@@ -41,8 +41,11 @@
      VIRGL_VERSION_MICRO >= (micro))
 #endif
 
-#define VIRGL_HAS_MAP_FIXED \
-    (VIRGL_CHECK_VERSION(1, 3, 0) && !IS_ENABLED(CONFIG_WIN32))
+#if VIRGL_CHECK_VERSION(1, 3, 0) && !IS_ENABLED(CONFIG_WIN32) && !defined(__APPLE__)
+#define VIRGL_HAS_MAP_FIXED 1
+#else
+#define VIRGL_HAS_MAP_FIXED 0
+#endif
 
 struct virtio_gpu_virgl_resource {
     struct virtio_gpu_simple_resource base;
@@ -843,6 +846,39 @@ static void virgl_cmd_get_capset(VirtIOGPU *g,
     virgl_renderer_fill_caps(gc.capset_id,
                              gc.capset_version,
                              (void *)resp->capset_data);
+#ifdef __APPLE__
+    /*
+     * ANGLE's Metal backend advertises GL_EXT_disjoint_timer_query for
+     * GL_TIME_ELAPSED while leaving rx::QueryMtl::queryCounter() as a no-op
+     * and QueryType::Timestamp unhandled in isResultAvailable(), so
+     * GL_TIMESTAMP queries never complete and hang compositors (e.g. KWin's
+     * GLRenderTimeQuery) inside Mesa's virgl_get_query_result().
+     * Clear virgl_caps_v1.bset.timer_query (offset 0x104, bit 12) so Mesa
+     * virgl does not advertise broken timer/timestamp query extensions.
+     */
+    if ((gc.capset_id == VIRTIO_GPU_CAPSET_VIRGL ||
+         gc.capset_id == VIRTIO_GPU_CAPSET_VIRGL2) &&
+        max_size >= 0x108) {
+        uint32_t bset;
+        memcpy(&bset, resp->capset_data + 0x104, sizeof(bset));
+        bset &= ~(1u << 12);
+        memcpy(resp->capset_data + 0x104, &bset, sizeof(bset));
+    }
+    /*
+     * Mesa ignores bset.timer_query and forces timer queries on whenever
+     * virgl_caps_v2.host_feature_check_version (offset 0x22c) < 15.
+     * startergo's macOS virglrenderer 1.3.0 patch downgrades it from 23 to 4
+     * on ANGLE; bump it to 15 so Mesa honors bset.timer_query == 0.
+     */
+    if (gc.capset_id == VIRTIO_GPU_CAPSET_VIRGL2 && max_size >= 0x230) {
+        uint32_t host_ver;
+        memcpy(&host_ver, resp->capset_data + 0x22c, sizeof(host_ver));
+        if (host_ver < 15) {
+            host_ver = 15;
+            memcpy(resp->capset_data + 0x22c, &host_ver, sizeof(host_ver));
+        }
+    }
+#endif
     virtio_gpu_ctrl_response(g, cmd, &resp->hdr, sizeof(*resp) + max_size);
     g_free(resp);
 }
@@ -1421,7 +1457,7 @@ static void virtio_gpu_fence_poll(void *opaque)
     virgl_renderer_poll();
     virtio_gpu_process_cmdq(g);
     if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
-        timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
+        timer_mod(gl->fence_poll, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 500);
     }
 }
 
@@ -1522,7 +1558,7 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
         return ret;
     }
 
-    gl->fence_poll = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+    gl->fence_poll = timer_new_us(QEMU_CLOCK_VIRTUAL,
                                   virtio_gpu_fence_poll, g);
 
     if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
