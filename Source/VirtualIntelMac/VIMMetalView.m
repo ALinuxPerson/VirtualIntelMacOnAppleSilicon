@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <math.h>
+#include <dlfcn.h>
 @import ApplicationServices;
 
 // Both presentation and GPU completion resolve on the main queue. Neither
@@ -89,8 +90,10 @@
 @property(nonatomic) BOOL ownsResponderFocus;
 @property id keyMonitor;
 @property id focusObserver;
-@property CFMachPortRef eventTap;
-@property CFRunLoopSourceRef eventTapSource;
+@property id appFocusObserver;
+@property id windowCloseObserver;
+@property BOOL pausesSystemShortcuts;
+@property BOOL releaseArmed,releaseSpoiled;
 @property CGFloat wheelRemainderX;
 @property CGFloat wheelRemainderY;
 @property NSMutableDictionary<id, NSNumber *> *trackpadTouchIDs;
@@ -99,7 +102,19 @@
 @property CFTimeInterval trackpadLastGestureEndedAt;
 @property(nonatomic, copy, readwrite) NSString *activeColorSpaceName;
 @property id<MTLRenderPipelineState> hdrCopyPipeline;
+// The real NSCursor always tracks the host's own pointer position, which in
+// relative mode has no relation to the guest's actual (delta-accumulated)
+// cursor position - so it stays hidden there (see -effectiveCursor) and this
+// sprite, independently positioned, stands in for it instead.
+@property NSImage *guestCursorImage;
+@property NSPoint guestCursorHotspotPoints;
+@property NSImageView *relativeCursorView;
+@property NSPoint relativeCursorPoint;
+@property BOOL touchReturnPending;
+@property CGPoint touchReturnPoint;
 - (void)routeCapturedKey:(NSEvent *)event;
+- (BOOL)releaseKeysTapped:(NSEvent *)event;
+- (BOOL)recaptureOnReleaseTap:(NSEvent *)event;
 - (void)cancelPendingSurface;
 - (void)drainPendingSurface;
 @end
@@ -116,12 +131,36 @@ typedef struct {
     double cpuCompletionSeconds;
 } VIMPresentationTiming;
 
-static CGEventRef VIMCapturedKey(CGEventTapProxy proxy,CGEventType type,CGEventRef event,void *context) {
-    VIMMetalView *view=(__bridge VIMMetalView *)context;
-    if(type==kCGEventTapDisabledByTimeout||type==kCGEventTapDisabledByUserInput){if(view.inputCaptured)CGEventTapEnable(view.eventTap,true);return event;}
-    if(!view.inputCaptured||!view.window.isKeyWindow||view.window.firstResponder!=view)return event;
-    [view routeCapturedKey:[NSEvent eventWithCGEvent:event]];
-    return NULL;
+// While the guest has the keyboard, pausing the window server's system
+// shortcuts makes ⌘Space, ⌘Tab, ⇧⌘3 and ⌥⌘⎋ arrive as ordinary key events,
+// with no permission. VM and remote desktop apps use the same private call.
+// The pause covers the whole login session, so it is held only while input
+// is captured, counted across windows; macOS lifts it if the app quits or
+// crashes. Without the call, ordinary typing still works and system
+// shortcuts stay with the host.
+typedef int32_t (*VIMHotKeyConnection)(void);
+typedef int32_t (*VIMSetHotKeyMode)(int32_t connection,int32_t mode);
+static VIMSetHotKeyMode VIMHotKeyModeSetter(int32_t *connection) {
+    static VIMSetHotKeyMode setter;static int32_t cid;static dispatch_once_t once;
+    dispatch_once(&once,^{
+        void *skyLight=dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",RTLD_LAZY);
+        VIMHotKeyConnection main=skyLight?(VIMHotKeyConnection)dlsym(skyLight,"SLSMainConnectionID"):NULL;
+        VIMSetHotKeyMode set=skyLight?(VIMSetHotKeyMode)dlsym(skyLight,"SLSSetGlobalHotKeyOperatingMode"):NULL;
+        if(!main||!set){   // the older CoreGraphics names
+            main=(VIMHotKeyConnection)dlsym(RTLD_DEFAULT,"CGSMainConnectionID");
+            set=(VIMSetHotKeyMode)dlsym(RTLD_DEFAULT,"CGSSetGlobalHotKeyOperatingMode");
+        }
+        if(main&&set){cid=main();if(cid)setter=set;}
+    });
+    if(connection)*connection=cid;
+    return setter;
+}
+static BOOL VIMSetSystemShortcutsPaused(BOOL paused) {
+    static NSInteger holders;int32_t connection;VIMSetHotKeyMode set=VIMHotKeyModeSetter(&connection);
+    if(!set)return NO;
+    if(paused){if(holders++==0&&set(connection,1)!=0){holders=0;return NO;}}   // 1: all system shortcuts off
+    else if(holders>0&&--holders==0)set(connection,0);                         // 0: back on
+    return YES;
 }
 static NSArray<NSArray *> *VIMModifierGroups(void) {
     static NSArray *groups;static dispatch_once_t once;
@@ -381,11 +420,22 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         [self refreshColorSpace];
         __weak VIMMetalView *weakSelf=self;
         self.keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown|NSEventMaskKeyUp|NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *event){
-            VIMMetalView *view=weakSelf;if(view.inputCaptured&&view.window.isKeyWindow&&view.window.firstResponder==view){[view routeCapturedKey:event];return nil;}return event;
+            VIMMetalView *view=weakSelf;if(view.inputCaptured&&view.window.isKeyWindow&&view.window.firstResponder==view){[view routeCapturedKey:event];return nil;}
+            return [view recaptureOnReleaseTap:event]?nil:event;
         }];
         self.focusObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:nil queue:nil usingBlock:^(NSNotification *note){if(note.object==weakSelf.window)[weakSelf releaseInputCapture];}];
+        self.appFocusObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:NSApp queue:nil usingBlock:^(NSNotification *note){
+            [weakSelf releaseInputCapture];
+        }];
+        self.windowCloseObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:nil queue:nil usingBlock:^(NSNotification *note){
+            if(note.object==weakSelf.window)[weakSelf releaseInputCapture];
+        }];
     }
     return self;
+}
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    if(newWindow!=self.window)[self releaseInputCapture];
+    [super viewWillMoveToWindow:newWindow];
 }
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
@@ -449,44 +499,80 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     self.activeColorSpaceName=label;
 }
 - (void)dealloc {
+    // Never leave the real Mac's own pointer decoupled from its hardware -
+    // that would strand the person's mouse system-wide, well outside this
+    // view/VM, if the window closed while relative mode was still active.
+    if(_relativeMouseMode)CGAssociateMouseAndMouseCursorPosition(true);
     [self cancelPendingSurface];
     if(self.keyMonitor)[NSEvent removeMonitor:self.keyMonitor];
     if(self.focusObserver)[NSNotificationCenter.defaultCenter removeObserver:self.focusObserver];
-    if(_eventTapSource){CFRunLoopRemoveSource(CFRunLoopGetMain(),_eventTapSource,kCFRunLoopCommonModes);CFRelease(_eventTapSource);}
-    if(_eventTap){CFMachPortInvalidate(_eventTap);CFRelease(_eventTap);}
+    if(self.appFocusObserver)[NSNotificationCenter.defaultCenter removeObserver:self.appFocusObserver];
+    if(self.windowCloseObserver)[NSNotificationCenter.defaultCenter removeObserver:self.windowCloseObserver];
+    if(_pausesSystemShortcuts)VIMSetSystemShortcutsPaused(NO);
+}
+@synthesize inputHandler=_inputHandler;
+- (void)setInputHandler:(void (^)(NSArray<NSDictionary *> *))inputHandler {
+    if(!inputHandler&&_inputHandler)[self releaseInputCapture];
+    _inputHandler=[inputHandler copy];
+}
+- (BOOL)canCaptureInput {
+    return self.inputHandler&&NSApp.isActive&&self.window.isKeyWindow&&!self.window.attachedSheet;
 }
 - (void)captureInput {
+    if(![self canCaptureInput]||self.window.firstResponder!=self)return;
     self.inputCaptured=YES;
-    if(!self.eventTap) {
-        CGEventMask mask=CGEventMaskBit(kCGEventKeyDown)|CGEventMaskBit(kCGEventKeyUp)|CGEventMaskBit(kCGEventFlagsChanged);
-        self.eventTap=CGEventTapCreate(kCGSessionEventTap,kCGHeadInsertEventTap,kCGEventTapOptionDefault,mask,VIMCapturedKey,(__bridge void *)self);
-        if(self.eventTap){self.eventTapSource=CFMachPortCreateRunLoopSource(NULL,self.eventTap,0);CFRunLoopAddSource(CFRunLoopGetMain(),self.eventTapSource,kCFRunLoopCommonModes);}
-        else {
-            // Stock macOS requires user-approved Accessibility access to route
-            // system-reserved shortcuts such as Cmd-Tab and Cmd-Space. Ask only
-            // once; without it ordinary typing still works, and the tap is
-            // created automatically on a later capture once access is granted.
-            NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
-            if(![defaults boolForKey:@"VIMAccessibilityPrompted"]) {
-                [defaults setBool:YES forKey:@"VIMAccessibilityPrompted"];
-                AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge NSString *)kAXTrustedCheckOptionPrompt:@YES});
-            }
-        }
-    }
-    if(self.eventTap)CGEventTapEnable(self.eventTap,true);
+    if(!self.pausesSystemShortcuts&&VIMSetSystemShortcutsPaused(YES))self.pausesSystemShortcuts=YES;
     [self refreshNativeCursor];
 }
 - (void)releaseInputCapture {
-    self.inputCaptured=NO;[self releasePressedKeys];
+    // Also called on focus loss (see the NSWindowDidResignKeyNotification
+    // observer below): leaving relative mode on while some other app is
+    // frontmost would strand the real pointer there too, decoupled from the
+    // hardware well outside this VM's window.
+    self.relativeMouseMode=NO;
+    self.inputCaptured=NO;self.releaseArmed=NO;[self releasePressedKeys];
     self.wheelRemainderX=0;self.wheelRemainderY=0;
-    if(self.eventTap)CGEventTapEnable(self.eventTap,false);
+    if(self.pausesSystemShortcuts){VIMSetSystemShortcutsPaused(NO);self.pausesSystemShortcuts=NO;}
     [self refreshNativeCursor];
 }
-- (void)routeCapturedKey:(NSEvent *)event {
+// The release keys act on a tap: pressed together and let go with no other
+// key in between. So shortcuts that include them, such as ⌥⌘⎋ and ⌥⌘Space,
+// still go to the guest, which sees the modifiers meanwhile. Returns YES when
+// `event` completes a tap.
+- (BOOL)releaseKeysTapped:(NSEvent *)event {
     NSEventModifierFlags release=NSEventModifierFlagOption|(self.releaseWithControlOption?NSEventModifierFlagControl:NSEventModifierFlagCommand);
-    if((event.modifierFlags&release)==release) {
+    NSEventModifierFlags held=event.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagOption|NSEventModifierFlagControl|NSEventModifierFlagShift);
+    if(event.type==NSEventTypeKeyDown&&self.releaseArmed)self.releaseSpoiled=YES;
+    if(event.type!=NSEventTypeFlagsChanged)return NO;
+    if(held==release){if(!self.releaseArmed){self.releaseArmed=YES;self.releaseSpoiled=NO;}return NO;}
+    if(!self.releaseArmed)return NO;
+    if(held&~release)self.releaseSpoiled=YES;
+    if((held&release)==release)return NO;
+    self.releaseArmed=NO;
+    return !self.releaseSpoiled;
+}
+// The release keys toggle: once released, a tap captures again, unless
+// something else in the window (a text field) has keyboard focus.
+- (BOOL)recaptureOnReleaseTap:(NSEvent *)event {
+    NSResponder *focus=self.window.firstResponder;
+    if(self.inputCaptured||![self canCaptureInput]||(focus&&focus!=self&&focus!=self.window))return NO;
+    if(![self releaseKeysTapped:event])return NO;
+    [self.window makeFirstResponder:self];[self captureInput];return self.inputCaptured;
+}
+- (void)routeCapturedKey:(NSEvent *)event {
+    // The capture tap intercepts every keyDown/keyUp system-wide while
+    // captured, including this app's own menu key equivalents - an ordinary
+    // keystroke-based shortcut (unlike the modifier-only combo just below)
+    // never reaches AppKit's menu matching at all, it would just get
+    // forwarded to the guest as a regular keypress. Handle it here instead.
+    if(self.supportsRelativeMouseMode&&event.type==NSEventTypeKeyDown&&
+       (event.modifierFlags&NSEventModifierFlagDeviceIndependentFlagsMask)==(NSEventModifierFlagCommand|NSEventModifierFlagShift)&&
+       [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"m"]) {
+        self.relativeMouseMode=!self.relativeMouseMode;return;
+    }
+    if([self releaseKeysTapped:event]) {
         [self releaseInputCapture];
-        // Releasing only the tap leaves AppKit's first responder forwarding
+        // Releasing capture alone leaves AppKit's first responder forwarding
         // Command equivalents (and later key-ups) straight back to the guest.
         if(self.window.firstResponder==self)[self.window makeFirstResponder:nil];
         return;
@@ -568,13 +654,65 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     _softwareCursor=value;
     [self refreshNativeCursor];
 }
+- (void)setRelativeMouseMode:(BOOL)value {
+    if(value&&!self.supportsRelativeMouseMode)return;
+    if(_relativeMouseMode==value)return;
+    _relativeMouseMode=value;
+    if(value){CGRect frame=self.presentationLayer.frame;self.relativeCursorPoint=NSMakePoint(NSMidX(frame),NSMidY(frame));}
+    // Decouple the real cursor from physical mouse movement instead of
+    // clamping it at the window edge: it just sits still wherever it already
+    // was (invisible - see -effectiveCursor) while NSEvent's deltaX/deltaY
+    // keep reporting raw hardware motion regardless of screen edges, exactly
+    // like any other game's captured mouse-look. Restore normal coupling
+    // when leaving relative mode so the pointer can be seen/used again.
+    if(value&&self.window) {
+        NSRect onScreen=[self.window convertRectToScreen:[self convertRect:self.bounds toView:nil]];
+        CGFloat top=NSMaxY(NSScreen.screens.firstObject.frame);
+        CGWarpMouseCursorPosition(CGPointMake(NSMidX(onScreen),top-NSMidY(onScreen)));
+        [self.window makeFirstResponder:self];[self captureInput];
+    }
+    CGAssociateMouseAndMouseCursorPosition(!value);
+    [self refreshNativeCursor];[self updateRelativeCursorView];
+    if(self.relativeMouseModeObserver)self.relativeMouseModeObserver();
+}
+- (void)updateRelativeCursorView {
+    if(!self.relativeMouseMode||!self.guestCursorVisible||!self.guestCursorImage){self.relativeCursorView.hidden=YES;return;}
+    if(!self.relativeCursorView) {
+        self.relativeCursorView=[[NSImageView alloc] initWithFrame:NSZeroRect];
+        self.relativeCursorView.imageScaling=NSImageScaleNone;self.relativeCursorView.editable=NO;
+        [self addSubview:self.relativeCursorView];
+    }
+    self.relativeCursorView.image=self.guestCursorImage;
+    NSSize size=self.guestCursorImage.size;
+    // The hotspot is measured down from the image's top edge; this view's
+    // frame origin is its bottom-left corner in the (non-flipped) superview.
+    self.relativeCursorView.frame=NSMakeRect(self.relativeCursorPoint.x-self.guestCursorHotspotPoints.x,
+        self.relativeCursorPoint.y-(size.height-self.guestCursorHotspotPoints.y),size.width,size.height);
+    self.relativeCursorView.hidden=NO;
+}
+- (void)setGuestCursorTrackedPosition:(NSPoint)guestPixelPosition {
+    // drawableSize is the guest's current framebuffer resolution in pixels
+    // (the same quantity -updateGuestCursorScale divides by to convert the
+    // cursor glyph's own pixel size to view points); frame is where that
+    // framebuffer is actually presented within this view, in points.
+    CGSize pixels=self.presentationLayer.drawableSize;CGRect frame=self.presentationLayer.frame;
+    if(pixels.width<=0||pixels.height<=0||frame.size.width<=0||frame.size.height<=0)return;
+    CGFloat normalizedX=MAX(0,MIN(1,guestPixelPosition.x/pixels.width)),
+            normalizedY=MAX(0,MIN(1,guestPixelPosition.y/pixels.height));
+    // This view isn't flipped (Y increases upward); the guest's Y increases
+    // downward from the top, so it inverts here - the same flip
+    // -mouseMoved: already does, just in the opposite direction.
+    self.relativeCursorPoint=NSMakePoint(frame.origin.x+normalizedX*frame.size.width,
+        frame.origin.y+(1-normalizedY)*frame.size.height);
+    if(self.relativeMouseMode)[self updateRelativeCursorView];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)setGuestCursorVisible:(BOOL)visible {
     // QEMU also reports visibility while the mouse moves. Reinstalling the
     // identical cursor invalidates AppKit's cursor rectangles and registers
     // its image with WindowServer on every report, even during window drags.
     if(_guestCursorVisible==visible)return;
-    self.cursorVisibilityUpdates++;_guestCursorVisible=visible;[self refreshNativeCursor];
+    self.cursorVisibilityUpdates++;_guestCursorVisible=visible;[self refreshNativeCursor];[self updateRelativeCursorView];
 }
 - (void)setGuestCursorPixels:(NSData *)pixels width:(NSUInteger)width height:(NSUInteger)height hotspot:(NSPoint)hotspot {
     if(!width||!height||width>256||height>256||pixels.length!=width*height*4||!isfinite(hotspot.x)||!isfinite(hotspot.y)||hotspot.x<0||hotspot.y<0||hotspot.x>=width||hotspot.y>=height)return;
@@ -598,7 +736,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         kCGBitmapByteOrder32Little|(CGBitmapInfo)kCGImageAlphaPremultipliedFirst,provider,NULL,NO,kCGRenderingIntentDefault);
     if(cg) {
         NSImage *image=[[NSImage alloc] initWithCGImage:cg size:NSMakeSize(width/scale,height/scale)];
-        self.guestCursor=[[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(hotspot.x/scale,hotspot.y/scale)];
+        NSPoint hotspotPoints=NSMakePoint(hotspot.x/scale,hotspot.y/scale);
+        self.guestCursor=[[NSCursor alloc] initWithImage:image hotSpot:hotspotPoints];
+        self.guestCursorImage=image;self.guestCursorHotspotPoints=hotspotPoints;[self updateRelativeCursorView];
         CGImageRelease(cg);[self refreshNativeCursor];
     }
     CGColorSpaceRelease(color);CGDataProviderRelease(provider);
@@ -610,7 +750,13 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     // overlay a second host cursor while the installer view owns focus.
     BOOL hideSoftware=self.softwareCursor&&self.window.isKeyWindow&&
         (self.inputCaptured||self.ownsResponderFocus);
-    if(hideSoftware||(self.inputCaptured&&!self.guestCursorVisible)) {
+    // The glyph this app shows always tracks the host's own mouse position,
+    // correct only while that position IS the guest's cursor position
+    // (absolute/tablet mode). In relative mode the guest's actual cursor is
+    // wherever accumulated deltas have left it - no relation to where the
+    // host pointer is on screen - so showing it here would just mislead
+    // about where a click will actually land. Show nothing instead.
+    if(self.relativeMouseMode||hideSoftware||(self.inputCaptured&&!self.guestCursorVisible)) {
         if(!self.hiddenCursor)self.hiddenCursor=[[NSCursor alloc] initWithImage:[[NSImage alloc] initWithSize:NSMakeSize(1,1)] hotSpot:NSZeroPoint];
         cursor=self.hiddenCursor;
     }return cursor;
@@ -755,8 +901,18 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self emit:events];
     [self releaseTrackpadTouches];
 }
+// Touchscreen input arrives as synthesized mouse events away from the hardware
+// cursor, which never moves. On lift macOS posts a move back to that cursor.
+static BOOL VIMSynthesizedPointer(NSEvent *event) {
+    CGEventRef cg=event.CGEvent;
+    return cg&&CGEventGetIntegerValueField(cg,kCGEventSourceStateID)!=kCGEventSourceStateHIDSystemState;
+}
+static CGPoint VIMHardwareCursor(void) {
+    CGEventRef now=CGEventCreate(NULL);CGPoint p=now?CGEventGetLocation(now):CGPointZero;
+    if(now)CFRelease(now);return p;
+}
 - (NSArray *)pointerPositionEventsForEvent:(NSEvent *)event allowInactive:(BOOL)allowInactive {
-    if((!allowInactive&&!self.window.isKeyWindow)||event.window!=self.window)return nil;
+    if((!allowInactive&&!self.window.isKeyWindow)||event.window!=self.window||self.relativeMouseMode)return nil;
     NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];CGRect frame=self.presentationLayer.frame;
     if(frame.size.width<=0||frame.size.height<=0)return nil;
     BOOL dragging=event.type==NSEventTypeLeftMouseDragged||event.type==NSEventTypeRightMouseDragged||event.type==NSEventTypeOtherMouseDragged;
@@ -774,6 +930,28 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
              @{@"type":@"abs",@"data":@{@"axis":@"y",@"value":@(y)}}];
 }
 - (void)mouseMoved:(NSEvent *)event {
+    if(self.touchReturnPending) {
+        CGPoint q=CGEventGetLocation(event.CGEvent),r=self.touchReturnPoint;
+        if(event.type==NSEventTypeMouseMoved&&VIMSynthesizedPointer(event)&&hypot(q.x-r.x,q.y-r.y)<1)return;
+        self.touchReturnPending=NO;
+    }
+    if(self.relativeMouseMode) {
+        if(!self.window.isKeyWindow)return;
+        // deltaX/deltaY are already the host's raw per-event motion, exactly
+        // what a real relative mouse's HID reports would carry - no need to
+        // derive it from successive absolute positions (which would also
+        // break at the window edge, where the tablet's clamped position
+        // stops moving but the physical mouse keeps going).
+        int dx=(int)MAX(-127,MIN(127,event.deltaX)),dy=(int)MAX(-127,MIN(127,event.deltaY));
+        // Only the deltas are sent here; the sprite's own position comes
+        // from -setGuestCursorTrackedPosition:, the guest's own authoritative
+        // tracked position, not a host-side estimate accumulated from these
+        // same deltas (which drifted from the guest's real, accelerated
+        // position the more the mouse moved).
+        if(dx||dy)[self emit:@[@{@"type":@"rel",@"data":@{@"axis":@"x",@"value":@(dx)}},
+                               @{@"type":@"rel",@"data":@{@"axis":@"y",@"value":@(dy)}}]];
+        return;
+    }
     NSArray *pos=[self pointerPositionEventsForEvent:event allowInactive:NO];
     if(pos)[self emit:pos];
 }
@@ -787,6 +965,10 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(pos)[batch addObjectsFromArray:pos];
     [batch addObject:@{@"type":@"btn",@"data":@{@"button":button,@"down":@(down)}}];
     [self emit:batch];
+    if(!down&&VIMSynthesizedPointer(event)) {
+        CGPoint q=CGEventGetLocation(event.CGEvent),cursor=VIMHardwareCursor();
+        if(hypot(q.x-cursor.x,q.y-cursor.y)>=1){self.touchReturnPending=YES;self.touchReturnPoint=cursor;}
+    }
 }
 - (void)mouseDown:(NSEvent *)e { [self button:@"left" event:e down:YES]; }
 - (void)mouseUp:(NSEvent *)e { [self button:@"left" event:e down:NO]; }
@@ -934,13 +1116,10 @@ static BOOL VIMTouchIsFromTrackpad(NSTouch *touch) {
     // preserve the host's already-directed scroll delta directly.
     CGFloat direction=(self.guestHasNaturalScrolling&&e.isDirectionInvertedFromDevice)?-1:1;
     CGFloat totals[2]={self.wheelRemainderX+x*direction,self.wheelRemainderY+y*direction};
-    // Cap per-event precise wheel bursts so a single fast trackpad event does
-    // not emit a dense click burst that triggers exponential guest HID wheel
-    // acceleration; keep discrete wheel mice bounded to 16 ticks per event.
-    CGFloat limit=precise?4:16;
+    // Bound each axis to 16 ticks without retaining a backlog.
     NSMutableArray *events=[NSMutableArray array];
     for(NSUInteger axis=0;axis<2;axis++) {
-        CGFloat total=MAX(-limit,MIN(limit,totals[axis]));
+        CGFloat total=MAX(-16,MIN(16,totals[axis]));
         NSUInteger count=(NSUInteger)floor(fabs(total)+1e-9);
         NSString *button=axis==0?(total>0?@"wheel-left":@"wheel-right"):
             (total>0?@"wheel-up":@"wheel-down");

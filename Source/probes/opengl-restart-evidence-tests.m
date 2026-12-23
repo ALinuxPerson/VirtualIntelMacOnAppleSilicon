@@ -46,15 +46,15 @@ int main(void){@autoreleasepool {
     assert(VIMOpenGLBundledSupportMatches(@"lion",report,versioned)); // no rebuild churn
     graphics[@"GraphicsSupportRevision"]=@12;
     assert(VIMOpenGLBundledSupportMatches(@"lion",report,versioned)); // no downgrade
-    for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mavericks",@"highsierra"]){
+    for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",
+        @"yosemite",@"elcapitan",@"sierra",@"highsierra",@"mojave"]){
+        NSInteger rev=[guest isEqualToString:@"tiger"]?19:18;
         NSDictionary *bundled=@{@"GraphicsSupportRevision":@(VIMOpenGLSupportRevision(guest))};
-        assert(!VIMOpenGLBundledSupportMatches(guest,report,bundled)); // rev 12 upgrades across all families
-    }
-    graphics[@"GraphicsSupportRevision"]=@13;
-    for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mavericks",@"highsierra"]){
-        NSDictionary *bundled=@{@"GraphicsSupportRevision":@(VIMOpenGLSupportRevision(guest))};
-        BOOL affected=[@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest];
-        assert(VIMOpenGLBundledSupportMatches(guest,report,bundled)==!affected);
+        assert([bundled[@"GraphicsSupportRevision"] isEqual:@(rev)]);
+        graphics[@"GraphicsSupportRevision"]=@(rev-1);
+        assert(!VIMOpenGLBundledSupportMatches(guest,report,bundled));
+        graphics[@"GraphicsSupportRevision"]=@(rev);
+        assert(VIMOpenGLBundledSupportMatches(guest,report,bundled));
     }
     [graphics removeObjectForKey:@"GraphicsSupportRevision"];
     NSDictionary *ack=@{@"MachineIdentifier":@"machine",@"RequestState":@"acknowledged",@"FromBootSessionUUID":old,@"GuestReport":before};

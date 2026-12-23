@@ -263,7 +263,15 @@ final class HybridHarness {
             apic_eoi: { _, _ in },
             apic_icr: { _, icr in HybridHarness.current!.icrSeen.append(icr) },
             poll_and_ack_interrupt: nil,
-            cpuid_ex: nil)
+            cpuid_ex: { _, leaf, subleaf, _, _, _, cr4, _, xcr0, _, out in
+                guard let out else { return }
+                out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0
+                if leaf == 1 {
+                    out[2] = (cr4 & (1 << 18)) != 0 ? (1 << 27) : 0
+                } else if leaf == 0xD && subleaf == 0 {
+                    out[1] = (xcr0 & 4) != 0 ? 832 : 576
+                }
+            })
         guard let created = engine_create(&config, &ops) else { return 3 }
         machineOps = ops
         if ProcessInfo.processInfo.environment["ENGINE_HYBRID_SMP"] == "1" { engine_prepare_count(created, 2) }
@@ -351,12 +359,12 @@ final class HybridHarness {
                 }
                 // 300 processes ran kernel code and exited, which must not cost the kernel its translations each time.
                 let higher =
-                    tally.split(separator: "\n").first { $0.hasSuffix("a store higher in the tables") }?.split(
+                    tally.split(separator: "\n").first { $0.contains("  a store higher in the tables") }?.split(
                         separator: " "
                     ).dropFirst(2).first.flatMap { Int($0) } ?? .max
                 if ProcessInfo.processInfo.environment["LC_HVDBT_NO_SHARE"] != "1", higher > 300 {
                     FileHandle.standardError.write(
-                        Data("kernel blocks died with exiting processes: \\(higher) times\n".utf8))
+                        Data("kernel blocks died with exiting processes: \(higher == .max ? "an unknown number of" : String(higher)) times\n".utf8))
                     return 6
                 }
                 // 250,000 stores go to a frame that stopped being a table: only the first may trap.

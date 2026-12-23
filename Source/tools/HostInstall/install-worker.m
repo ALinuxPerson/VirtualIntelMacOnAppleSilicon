@@ -241,6 +241,33 @@ static NSData *Run(NSString *program,NSArray<NSString *> *arguments,NSURL *cwd,B
         program.lastPathComponent,arguments.firstObject,task.terminationStatus]);
     return data;
 }
+// hdiutil detach exits 16 when something still has the volume open. On a host that is usually brief: Spotlight,
+// fseventsd or an antivirus scanner looking at a volume that just appeared. Issue #84: one such moment at the end
+// of setup threw the whole installation away. Wait and ask again, for about half a minute, and only then, as a
+// last resort, force the detach: these are the worker's own scratch images, and failing setup loses more.
+static int DetachOnce(NSString *target,BOOL force) {
+    NSTask *task=[NSTask new];task.executableURL=[NSURL fileURLWithPath:HDI];
+    task.arguments=force?@[@"detach",@"-force",target]:@[@"detach",target];
+    task.environment=@{@"PATH":@"/usr/bin:/bin:/usr/sbin:/sbin",@"LC_ALL":@"C"};
+    task.standardInput=NSFileHandle.fileHandleWithNullDevice;
+    NSError *error=nil;BOOL launched=[task launchAndReturnError:&error];Require(launched,error.localizedDescription);
+    [task waitUntilExit];
+    return task.terminationStatus;
+}
+static void Detach(NSString *target) {
+    const unsigned waits[]={1,1,2,2,3,4,5,6,8};
+    int status=DetachOnce(target,NO);
+    for(unsigned attempt=0;status==16&&attempt<sizeof waits/sizeof waits[0];attempt++) {
+        fprintf(stderr,"%s is busy; trying again in %u s.\n",target.UTF8String,waits[attempt]);
+        sleep(waits[attempt]);
+        status=DetachOnce(target,NO);
+    }
+    if(status==16) {
+        fprintf(stderr,"%s is still busy; forcing the detach.\n",target.UTF8String);
+        status=DetachOnce(target,YES);
+    }
+    Require(status==0,[NSString stringWithFormat:@"hdiutil (detach) exited with status %d.",status]);
+}
 static NSDictionary *ToolPlist(NSString *program,NSArray<NSString *> *arguments) {
     return [NSPropertyListSerialization propertyListWithData:Run(program,arguments,nil,YES) options:0 format:NULL error:NULL];
 }
@@ -1925,6 +1952,14 @@ static void StageAccount(VIMInstallTarget *target,NSURL *system,NSDictionary *ow
     BOOL lion=[guest isEqual:@"lion"];
     BOOL mountain=[guest isEqual:@"mountainlion"];
     BOOL mavericks=[guest isEqual:@"mavericks"];
+    // Turn fast user switching off on every release. Lion and Mountain
+    // Lion turn it on when the key is missing, which puts the account
+    // name in the menu bar. A one-account VM has nobody to switch to;
+    // Users & Groups (Login Options) still turns it back on.
+    NSString *globalPath=@"Library/Preferences/.GlobalPreferences.plist";
+    NSMutableDictionary *preferences=[Plist(At(target.root,globalPath)) mutableCopy]?:[NSMutableDictionary dictionary];
+    preferences[@"MultipleSessionEnabled"]=@NO;
+    [target plist:globalPath value:preferences mode:0644];
     BOOL bigSur=VIMIsAssistantGuest(guest);
     BOOL miniBuddy=bigSur||[@[@"yosemite",@"elcapitan",@"sierra",@"highsierra",@"mojave",@"catalina"] containsObject:guest];
     NSString *algorithm=lion?@"SALTED-SHA512":((mountain||mavericks||miniBuddy)?@"SALTED-SHA512-PBKDF2":nil);
@@ -2207,8 +2242,8 @@ static BOOL MountAt(NSArray<NSDictionary *> *entities,NSURL *mount) {
 }
 
 static void MountRecoveryImages(NSURL *image,NSURL *media,NSURL *base,BOOL *mediaAttached,BOOL *baseAttached) {
-    if(*baseAttached){Run(HDI,@[@"detach",base.path],nil,NO);*baseAttached=NO;}
-    if(*mediaAttached){Run(HDI,@[@"detach",media.path],nil,NO);*mediaAttached=NO;}
+    if(*baseAttached){Detach(base.path);*baseAttached=NO;}
+    if(*mediaAttached){Detach(media.path);*mediaAttached=NO;}
     Directory(media);Directory(base);
     NSArray *parts=Attach(@[@"-readonly",@"-noverify",@"-owners",@"off",@"-mountpoint",media.path,image.path]);
     *mediaAttached=YES;
@@ -2237,8 +2272,8 @@ static void ValidateUpdatedRecovery(NSURL *image,NSURL *attempt,NSString *expect
     @finally {
         // Cleanup errors stay fatal; never pretend that a busy attached
         // image is gone or remove anything under its mountpoint.
-        if(baseAttached)Run(HDI,@[@"detach",base.path],nil,NO);
-        if(mediaAttached)Run(HDI,@[@"detach",media.path],nil,NO);
+        if(baseAttached)Detach(base.path);
+        if(mediaAttached)Detach(media.path);
         rmdir(base.fileSystemRepresentation);rmdir(media.fileSystemRepresentation);rmdir(scratch.fileSystemRepresentation);
     }
     Checkpoint(attempt);
@@ -2299,7 +2334,7 @@ static void StageRecovery(NSURL *image,NSURL *mount,NSURL *media,NSURL *base,NSS
             !stat(At(mount,loader).fileSystemRepresentation,&file),@"The recovery boot files are missing.");
         bootFolder=(uint32_t)directory.st_ino;bootFile=(uint32_t)file.st_ino;
     } @finally {
-        Run(HDI,@[@"detach",device?:image.path],nil,NO);*attached=NO;
+        Detach(device?:image.path);*attached=NO;
     }
     NSError *error=nil;
     BOOL finalized=VIMFinalizeHFSCatalog(image,0,(uint64_t)VIMHFSRecoverySectors*512,permissions,bootFolder,bootFile,&error);
@@ -2597,7 +2632,7 @@ static void WithSplitAPFSDisk(NSURL *image,BOOL *attached,void (^body)(NSString 
     @try {
         Require(whole!=nil,@"Could not open the new System and Data disk.");
         body(whole,parts);
-    } @finally {Run(HDI,@[@"detach",whole?:image.path],nil,NO);*attached=NO;}
+    } @finally {Detach(whole?:image.path);*attached=NO;}
 }
 
 static NSDictionary *SplitAPFSGroup(NSString *store,NSURL *attempt,BOOL includeUpdate) {
@@ -2855,6 +2890,78 @@ static BOOL MachODataHasArch(NSData *data,uint32_t targetCpuType) {
     return NO;
 }
 
+static NSData *MachODataMergingPowerPCSlices(NSData *shimBytes,NSData *origBytes) {
+    if(origBytes.length<8||shimBytes.length<12)return shimBytes;
+    const uint8_t *ob=origBytes.bytes;
+    uint32_t omagic=0;memcpy(&omagic,ob,4);
+    if(OSSwapBigToHostInt32(omagic)!=0xcafebabeu)return shimBytes;
+    uint32_t onfat=0;memcpy(&onfat,ob+4,4);
+    onfat=OSSwapBigToHostInt32(onfat);
+    NSMutableArray<NSDictionary *> *ppcSlices=[NSMutableArray array];
+    for(uint32_t i=0;i<onfat&&8+(i+1)*20<=origBytes.length;++i) {
+        uint32_t cpu=0,sub=0,off=0,sz=0,al=0;
+        memcpy(&cpu,ob+8+i*20,4);cpu=OSSwapBigToHostInt32(cpu);
+        memcpy(&sub,ob+8+i*20+4,4);sub=OSSwapBigToHostInt32(sub);
+        memcpy(&off,ob+8+i*20+8,4);off=OSSwapBigToHostInt32(off);
+        memcpy(&sz,ob+8+i*20+12,4);sz=OSSwapBigToHostInt32(sz);
+        memcpy(&al,ob+8+i*20+16,4);al=OSSwapBigToHostInt32(al);
+        if((cpu==0x00000012u||cpu==0x01000012u)&&sz>0&&(uint64_t)off+(uint64_t)sz<=origBytes.length) {
+            [ppcSlices addObject:@{@"cpu":@(cpu),@"sub":@(sub),@"al":@(al),@"data":[origBytes subdataWithRange:NSMakeRange(off,sz)]}];
+        }
+    }
+    if(!ppcSlices.count)return shimBytes;
+
+    const uint8_t *sb=shimBytes.bytes;
+    uint32_t smagic=0;memcpy(&smagic,sb,4);
+    NSMutableArray<NSDictionary *> *all=[NSMutableArray array];
+    NSMutableSet<NSNumber *> *seen=[NSMutableSet set];
+    if(OSSwapBigToHostInt32(smagic)==0xcafebabeu) {
+        uint32_t snfat=0;memcpy(&snfat,sb+4,4);
+        snfat=OSSwapBigToHostInt32(snfat);
+        for(uint32_t i=0;i<snfat&&8+(i+1)*20<=shimBytes.length;++i) {
+            uint32_t cpu=0,sub=0,off=0,sz=0,al=0;
+            memcpy(&cpu,sb+8+i*20,4);cpu=OSSwapBigToHostInt32(cpu);
+            memcpy(&sub,sb+8+i*20+4,4);sub=OSSwapBigToHostInt32(sub);
+            memcpy(&off,sb+8+i*20+8,4);off=OSSwapBigToHostInt32(off);
+            memcpy(&sz,sb+8+i*20+12,4);sz=OSSwapBigToHostInt32(sz);
+            memcpy(&al,sb+8+i*20+16,4);al=OSSwapBigToHostInt32(al);
+            if(sz>0&&(uint64_t)off+(uint64_t)sz<=shimBytes.length) {
+                [all addObject:@{@"cpu":@(cpu),@"sub":@(sub),@"al":@(al),@"data":[shimBytes subdataWithRange:NSMakeRange(off,sz)]}];
+                [seen addObject:@(cpu)];
+            }
+        }
+    } else if(smagic==0xfeedfaceu||smagic==0xfeedfacfu) {
+        uint32_t cpu=0,sub=0;
+        memcpy(&cpu,sb+4,4);memcpy(&sub,sb+8,4);
+        [all addObject:@{@"cpu":@(cpu),@"sub":@(sub),@"al":@12,@"data":shimBytes}];
+        [seen addObject:@(cpu)];
+    }
+    if(!all.count)return shimBytes;
+    for(NSDictionary *p in ppcSlices) {
+        if(![seen containsObject:p[@"cpu"]]){[all addObject:p];[seen addObject:p[@"cpu"]];}
+    }
+    uint32_t count=(uint32_t)all.count;
+    NSMutableData *out=[NSMutableData dataWithLength:8+(NSUInteger)count*20];
+    uint32_t beMagic=OSSwapHostToBigInt32(0xcafebabeu),beCount=OSSwapHostToBigInt32(count);
+    memcpy((uint8_t *)out.mutableBytes,&beMagic,4);
+    memcpy((uint8_t *)out.mutableBytes+4,&beCount,4);
+    for(uint32_t i=0;i<count;++i) {
+        NSDictionary *s=all[i];
+        uint32_t cpu=[s[@"cpu"] unsignedIntValue],sub=[s[@"sub"] unsignedIntValue],al=[s[@"al"] unsignedIntValue];
+        if(al<12)al=12;
+        if(al>14)al=14;
+        NSUInteger page=1u<<al,pad=(page-(out.length%page))%page;
+        if(pad)[out increaseLengthBy:pad];
+        NSData *data=s[@"data"];
+        uint32_t off=(uint32_t)out.length,sz=(uint32_t)data.length;
+        [out appendData:data];
+        uint32_t entry[5]={OSSwapHostToBigInt32(cpu),OSSwapHostToBigInt32(sub),
+            OSSwapHostToBigInt32(off),OSSwapHostToBigInt32(sz),OSSwapHostToBigInt32(al)};
+        memcpy((uint8_t *)out.mutableBytes+8+i*20,entry,20);
+    }
+    return out;
+}
+
 static void StagePassthroughOpenCL(VIMInstallTarget *target,NSURL *runtime,NSString *guest,NSURL *attempt) {
     static NSSet<NSString *> *supported=nil;
     if(!supported)supported=[NSSet setWithArray:@[
@@ -2906,6 +3013,7 @@ static void StagePassthroughOpenCL(VIMInstallTarget *target,NSURL *runtime,NSStr
     } else {
         finalBytes=srcBytes;
     }
+    finalBytes=MachODataMergingPowerPCSlices(finalBytes,origBytes);
     [target file:origRel data:finalBytes mode:0755];
     RemoveIfPresent(workStock);RemoveIfPresent(workI386);RemoveIfPresent(workFinal);RemoveIfPresent(workOrig);
 }
@@ -2950,6 +3058,7 @@ static void StagePassthroughVDA(VIMInstallTarget *target,NSURL *runtime,NSString
     } else {
         finalBytes=vdaBytes;
     }
+    finalBytes=MachODataMergingPowerPCSlices(finalBytes,origBytes);
     [target file:fwRel data:finalBytes mode:0755];
     RemoveIfPresent(workOrig);RemoveIfPresent(workI386);RemoveIfPresent(workFinal);
 }
@@ -3116,6 +3225,7 @@ static void StageTLSFix(VIMInstallTarget *target,NSURL *runtime,NSString *guest,
             finalBytes=shimBytes;
         }
     }
+    finalBytes=MachODataMergingPowerPCSlices(finalBytes,origBytes);
     [target file:origRel data:finalBytes mode:0755];
     [target directory:resDir mode:0755];
     [target file:[resDir stringByAppendingPathComponent:@"VIMTLSFixCA.pem"] data:Read(caURL) mode:0644];
@@ -3178,9 +3288,9 @@ static void StagePVGGraphics(VIMInstallTarget *target,NSURL *system,NSURL *runti
                 [report[@"ProductBuildVersion"] isEqual:build]&&
                 [report[@"OpenGLBootSelection"] isEqual:@YES]==[guest isEqual:@"mojave"],@"The graphics support does not match the staged system.");
             PublishPreparedGraphics(target,payload,manifest,build,guest);Checkpoint(attempt);
-        } @finally {Run(HDI,@[@"detach",disk?:work.path],nil,NO);}
+        } @finally {Detach(disk?:work.path);}
     } @finally {
-        Run(HDI,@[@"detach",source?:media.path],nil,NO);
+        Detach(source?:media.path);
     }
     *attached=NO;
     Remove(image);rmdir(work.fileSystemRepresentation);rmdir(media.fileSystemRepresentation);
@@ -3271,7 +3381,7 @@ static void StageAssistantCryptex(NSURL *zip,NSURL *preboot,NSURL *attempt,NSURL
             Require(MountAt(parts,mounted),@"The original macOS Intel Cryptex could not be opened.");
             BOOL valid=VIMVerifyAssistantIntelCryptexCaches(mounted,&issue);
             Require(valid,issue.localizedDescription);
-        } @finally {Run(HDI,@[@"detach",WholeDevice(parts)?:image.path],nil,NO);}
+        } @finally {Detach(WholeDevice(parts)?:image.path);}
     } @finally {rmdir(mounted.fileSystemRepresentation);rmdir(scratch.fileSystemRepresentation);}
 }
 
@@ -3648,7 +3758,7 @@ static void AssembleAssistant(NSURL *attempt,NSDictionary *request,NSData *passw
                 if([step isEqual:@"snapshot"])Progress(attempt,@"snapshot",@"Publishing and checking the startup snapshot…",.95,.96,-1,30);
             },&error);
             Require(verified!=nil,error.localizedDescription);
-        } @finally {Run(HDI,@[@"detach",device?:media.path],nil,NO);sourceAttached=NO;}
+        } @finally {Detach(device?:media.path);sourceAttached=NO;}
         Remove(seal);Checkpoint(attempt);
         Progress(attempt,@"convert",@"Finalizing the virtual disk…",.96,.98,0,0);
         NSData *info=Convert(qemu,raw.path,@"apple-sparsebundle",At(stage,@"Disks/System.qcow2"),attempt,.96);
@@ -4083,7 +4193,7 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
             } @finally {
                 @try {
                     if(apfsRootMounted){Run(@"/sbin/umount",@[root.path],nil,NO);apfsRootMounted=NO;}
-                    Run(HDI,@[@"detach",device?:appleFiles.path],nil,NO);
+                    Detach(device?:appleFiles.path);
                     targetAttached=NO;
                 } @catch(NSException *cleanup) {
                     if(!stageFailure)@throw;
@@ -4102,11 +4212,11 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
             }
         } @finally {
             @try {
-                if(baseAttached){Run(HDI,@[@"detach",base.path],nil,NO);baseAttached=NO;}
-                if(recoverySourceAttached){Run(HDI,@[@"detach",recoverySource.path],nil,NO);recoverySourceAttached=NO;}
-                if(esdAttached){Run(HDI,@[@"detach",esdMount.path],nil,NO);esdAttached=NO;}
+                if(baseAttached){Detach(base.path);baseAttached=NO;}
+                if(recoverySourceAttached){Detach(recoverySource.path);recoverySourceAttached=NO;}
+                if(esdAttached){Detach(esdMount.path);esdAttached=NO;}
             } @finally {
-                Run(HDI,@[@"detach",mediaDevice?:media.path],nil,NO);
+                Detach(mediaDevice?:media.path);
                 // Leave scratch alone if a detach threw: no cleanup of a mount.
                 sourceAttached=NO;
             }
